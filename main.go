@@ -713,7 +713,11 @@ func (c *config) runAgyWithArgs(ctx context.Context, prompt, timeout string, ext
 	// style 0 makes that console hidden, so no window flashes on screen. The
 	// `True` argument makes Run wait for pwsh to exit, and Go waits on wscript's
 	// process handle, so cmd.Run() still blocks until the whole job finishes.
-	cmd := exec.CommandContext(runCtx, "wscript.exe", vbsPath)
+	//
+	// `//B` (batch mode) suppresses the modal "Windows Script Host" error dialog
+	// that wscript would otherwise pop on a VBScript runtime error — without it a
+	// failure would hang invisibly until hardKillBudget instead of returning.
+	cmd := exec.CommandContext(runCtx, "wscript.exe", "//B", vbsPath)
 	cmd.Dir = c.tmpDir
 
 	stdout := &strings.Builder{}

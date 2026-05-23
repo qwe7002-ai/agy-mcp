@@ -11,15 +11,20 @@ other MCP client) can delegate work to agy over stdio.
 silently if any of them are pipes. That makes it unusable from a Claude tool session
 unless wrapped.
 
-This server bypasses the problem by **spawning agy inside a fresh console window**
+This server bypasses the problem by **spawning agy inside a fresh, hidden console**
 and **reading the rendered screen buffer back** when it finishes. Concretely, every
 tool call:
 
 1. Writes a one-shot PowerShell script that resizes the new console's buffer to
    500x32000, clears it, runs `agy.exe -p <prompt> --print-timeout <t>`, then
    dumps the rendered buffer via `$Host.UI.RawUI.GetBufferContents`.
-2. Launches it with `cmd /c start /wait "" pwsh -File <script>`, so agy gets real
-   console handles.
+2. Writes a one-line VBScript launcher and runs it with `wscript.exe //B`. The
+   VBScript calls `WScript.Shell.Run("<pwsh> ... -File <script>", 0, True)`:
+   `wscript` owns no console, so pwsh gets a brand-new console (agy sees real,
+   non-redirected handles); **window style `0` keeps that console hidden, so no
+   window flashes on screen**; and `True` blocks until pwsh exits (Go in turn
+   waits on `wscript`'s handle). `//B` suppresses the modal Windows Script Host
+   error dialog so a failure can't hang invisibly.
 3. Reads the output file and returns it as MCP text content.
 
 An earlier iteration shelled out to a separate PowerShell wrapper
@@ -152,7 +157,7 @@ $req | .\agy-mcp.exe
 ```
 
 A working install returns a JSON-RPC result whose content is exactly
-`AGY-MCP-SMOKE-OK`. A visible console window will flash briefly while agy runs.
+`AGY-MCP-SMOKE-OK`. agy runs in a hidden console, so no window appears.
 
 ## Known limits
 
@@ -165,5 +170,7 @@ A working install returns a JSON-RPC result whose content is exactly
   capture path runs `.TrimEnd()` per row to strip the padding, which also
   strips intentional trailing whitespace inside the response.
 - **Context cancel grace.** Cancelling a tool call kills only the outer
-  `cmd.exe` we launched. The detached console + `agy.exe` keep running until
-  agy's own `--print-timeout` fires; they don't free their slot immediately.
+  `wscript.exe` we launched. The detached hidden console + `pwsh` + `agy.exe`
+  keep running until agy's own `--print-timeout` fires; they don't free their
+  slot immediately, and a late `pwsh` may re-create its output temp file after
+  cleanup has run.
