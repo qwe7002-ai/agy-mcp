@@ -1,8 +1,8 @@
 # agy-mcp
 
 MCP server that exposes the [Antigravity CLI](https://antigravity.google) (`agy.exe`)
-as three tools — `query`, `code_review`, and `update_docs` — so Claude Code (or any
-other MCP client) can delegate work to agy over stdio.
+as four tools — `query`, `code_review`, `analyze_code`, and `update_docs` — so
+Claude Code (or any other MCP client) can delegate work to agy over stdio.
 
 ## Why
 
@@ -69,6 +69,29 @@ Arguments:
 agy is told "Output only your review as plain text. Do NOT edit, write, or create
 any file." so it stays read-only.
 
+### `analyze_code`
+
+Have agy **read a project's source and explain how it is implemented** — overall
+architecture, key modules and their responsibilities, important data
+structures/algorithms, control and data flow, and notable patterns. Point it at a
+local folder or a remote git repo.
+
+Arguments (provide exactly one of `path` / `git_url`):
+- `path` (string): absolute path to a local project folder to analyze.
+- `git_url` (string): git repository URL. The repo is **shallow-cloned**
+  (`git clone --depth 1`) into a temp dir under `AGY_MCP_TMP` and **deleted after
+  the call**.
+- `branch` (string, optional): for `git_url` only — branch or tag to check out
+  (passed to `git clone --branch`). Defaults to the repo's default branch.
+- `focus` (string, optional): a specific implementation question or feature to
+  target (e.g. `"how is the retry/backoff logic implemented"`). When omitted, agy
+  produces a full architecture overview.
+- `timeout` (string, default `"10m"`): agy's `--print-timeout`.
+
+agy runs read-only — it is told "Output only your analysis as plain text. Do NOT
+edit, write, or create any file." — and is invoked with `--add-dir <root>` so the
+project is its workspace root. Returns agy's analysis text.
+
 ### `update_docs`
 
 Have agy **update documentation in place** to reflect the code changes since the
@@ -126,7 +149,7 @@ Or copy the binary to `C:\Users\qwe7002\.local\bin\agy-mcp.exe` alongside
 `notebooklm-mcp.exe` and update the command path accordingly.
 
 Restart Claude Code; the tools surface as `mcp__agy__query`,
-`mcp__agy__code_review`, and `mcp__agy__update_docs`.
+`mcp__agy__code_review`, `mcp__agy__analyze_code`, and `mcp__agy__update_docs`.
 
 ## Configuration
 
@@ -174,3 +197,11 @@ A working install returns a JSON-RPC result whose content is exactly
   keep running until agy's own `--print-timeout` fires; they don't free their
   slot immediately, and a late `pwsh` may re-create its output temp file after
   cleanup has run.
+- **`analyze_code` clone leak on cancel.** When `analyze_code` clones a
+  `git_url`, the clone is deleted on return. But if the call is cancelled while
+  agy is still reading the clone, agy (detached, per the caveat above) holds
+  open handles, so `os.RemoveAll` fails and the clone dir lingers under
+  `AGY_MCP_TMP` (`agy-mcp-clone-*`). The failure is logged, not fatal. On the
+  next server startup a background sweep reclaims any leftover `agy-mcp-clone-*`
+  dirs older than 30 minutes (locked ones are skipped), so leaks self-heal across
+  restarts.

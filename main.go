@@ -41,9 +41,10 @@ import (
 const (
 	defaultAgyExe        = `C:\Users\qwe7002\AppData\Local\agy\bin\agy.exe`
 	defaultPwsh          = `pwsh`
-	defaultQueryTimeout  = "5m"
-	defaultReviewTimeout = "10m"
-	defaultDocsTimeout   = "10m"
+	defaultQueryTimeout   = "5m"
+	defaultReviewTimeout  = "10m"
+	defaultDocsTimeout    = "10m"
+	defaultAnalyzeTimeout = "10m"
 	// Cap on the inlined full diff. Beyond this we fall back to --stat plus a
 	// note, so agy isn't handed a megabyte of diff and can read repo files for
 	// current content instead.
@@ -100,6 +101,13 @@ func main() {
 
 	cfg.logger.Printf("agy-mcp starting (agy=%s pwsh=%s tmp=%s)",
 		cfg.agyExe, cfg.pwshPath, cfg.tmpDir)
+
+	// Best-effort reclaim of clone dirs leaked by a previous run (a tool call
+	// cancelled while agy still held open handles — see runAgyWithArgs caveat).
+	// Run in the background so startup isn't blocked, and only touch dirs older
+	// than hardKillBudget so an in-flight clone from a concurrent instance is
+	// left alone. Locked dirs (RemoveAll fails) are simply skipped.
+	go cfg.sweepStaleClones()
 	if _, err := os.Stat(cfg.agyExe); err != nil {
 		cfg.logger.Printf("WARNING: agy.exe not found at %s: %v", cfg.agyExe, err)
 	}
@@ -160,6 +168,32 @@ func main() {
 			mcp.DefaultString(defaultReviewTimeout),
 		),
 	), cfg.handleCodeReview)
+
+	s.AddTool(mcp.NewTool("analyze_code",
+		mcp.WithDescription(
+			"Have agy read a project's source code and explain how it is implemented: overall architecture, "+
+				"key modules and their responsibilities, important data structures/algorithms, control and data "+
+				"flow, and notable patterns. Point it at EITHER a local project folder (`path`) OR a remote git "+
+				"repository (`git_url`, shallow-cloned to a temp dir and deleted afterward) — provide exactly one. "+
+				"Use `focus` to ask how a specific feature/mechanism is implemented. "+
+				"agy runs read-only (it will not edit or create files). Returns agy's analysis text."),
+		mcp.WithString("path",
+			mcp.Description("Absolute path to a local project folder to analyze. Provide this OR git_url, not both."),
+		),
+		mcp.WithString("git_url",
+			mcp.Description("Git repository URL to clone (shallow, --depth 1) and analyze. The clone is deleted after the call. Provide this OR path, not both."),
+		),
+		mcp.WithString("branch",
+			mcp.Description("Optional. For git_url only: branch or tag to check out (passed to `git clone --branch`). Defaults to the repo's default branch."),
+		),
+		mcp.WithString("focus",
+			mcp.Description("Optional. A specific implementation question or feature to focus on (e.g. 'how is the retry/backoff logic implemented', 'how does the auth middleware work'). When omitted, agy gives a full architecture overview."),
+		),
+		mcp.WithString("timeout",
+			mcp.Description("agy --print-timeout value, e.g. '10m', '15m'. Defaults to 10m."),
+			mcp.DefaultString(defaultAnalyzeTimeout),
+		),
+	), cfg.handleAnalyzeCode)
 
 	s.AddTool(mcp.NewTool("update_docs",
 		mcp.WithDescription(
@@ -353,6 +387,185 @@ func buildReviewPrompt(paths []string, diff, reviewContext, concerns string) str
 	}
 
 	b.WriteString("Output only your review as plain text. Do NOT edit, write, or create any file.\n")
+	return b.String()
+}
+
+func (c *config) handleAnalyzeCode(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.GetArguments()
+
+	path, err := requireStringArg(args, "path", "")
+	if err != nil {
+		return mcp.NewToolResultError("analyze_code: " + err.Error()), nil
+	}
+	gitURL, err := requireStringArg(args, "git_url", "")
+	if err != nil {
+		return mcp.NewToolResultError("analyze_code: " + err.Error()), nil
+	}
+	path = strings.TrimSpace(path)
+	gitURL = strings.TrimSpace(gitURL)
+
+	switch {
+	case path == "" && gitURL == "":
+		return mcp.NewToolResultError("analyze_code: provide either 'path' (local folder) or 'git_url' (repo to clone)"), nil
+	case path != "" && gitURL != "":
+		return mcp.NewToolResultError("analyze_code: provide only one of 'path' or 'git_url', not both"), nil
+	}
+
+	branch, err := requireStringArg(args, "branch", "")
+	if err != nil {
+		return mcp.NewToolResultError("analyze_code: " + err.Error()), nil
+	}
+	focus, err := requireStringArg(args, "focus", "")
+	if err != nil {
+		return mcp.NewToolResultError("analyze_code: " + err.Error()), nil
+	}
+	timeout, err := requireStringArg(args, "timeout", defaultAnalyzeTimeout)
+	if err != nil {
+		return mcp.NewToolResultError("analyze_code: " + err.Error()), nil
+	}
+
+	// Resolve the root agy should read: either the validated local folder, or a
+	// fresh shallow clone of git_url that we delete when the call returns.
+	var root, sourceDesc string
+	if gitURL != "" {
+		if branch != "" && strings.TrimSpace(branch) != branch {
+			return mcp.NewToolResultError("analyze_code: 'branch' must not contain leading/trailing whitespace"), nil
+		}
+		clonedDir, cleanup, cloneErr := c.cloneRepo(ctx, gitURL, branch)
+		if cloneErr != nil {
+			return mcp.NewToolResultError("analyze_code: " + cloneErr.Error()), nil
+		}
+		defer cleanup()
+		root = clonedDir
+		if branch != "" {
+			sourceDesc = fmt.Sprintf("git repository %s (branch %s), cloned to %s", gitURL, branch, clonedDir)
+		} else {
+			sourceDesc = fmt.Sprintf("git repository %s, cloned to %s", gitURL, clonedDir)
+		}
+	} else {
+		if !filepath.IsAbs(path) {
+			return mcp.NewToolResultError(fmt.Sprintf("analyze_code: path %q must be absolute", path)), nil
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.IsDir() {
+			return mcp.NewToolResultError(fmt.Sprintf("analyze_code: path %q is not an existing directory", path)), nil
+		}
+		root = filepath.Clean(path)
+		sourceDesc = "local project folder " + root
+	}
+
+	prompt := buildAnalyzePrompt(root, focus)
+
+	// Grant read access to the project root explicitly. agy can already read any
+	// path without an allowlist, but --add-dir makes the project the intended
+	// workspace root for relative references in agy's output.
+	extraArgs := []string{"--add-dir", root}
+
+	c.logger.Printf("analyze_code: source=%q focus_len=%d timeout=%s prompt_len=%d",
+		sourceDesc, len(focus), timeout, len(prompt))
+
+	out, err := c.runAgyWithArgs(ctx, prompt, timeout, extraArgs)
+	if err != nil {
+		c.logger.Printf("analyze_code error: %v", err)
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	c.logger.Printf("analyze_code ok: response_len=%d", len(out))
+	return mcp.NewToolResultText(out), nil
+}
+
+// cloneRepo shallow-clones gitURL into a fresh temp directory under tmpDir and
+// returns that directory plus a cleanup func that removes it. When branch is
+// non-empty it is passed to `git clone --branch` (a branch or tag name). The
+// clone is bounded by hardKillBudget via the context.
+func (c *config) cloneRepo(ctx context.Context, gitURL, branch string) (dir string, cleanup func(), err error) {
+	dir = filepath.Join(c.tmpDir, "agy-mcp-clone-"+uuid.NewString())
+	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+		return "", nil, fmt.Errorf("create clone dir: %w", mkErr)
+	}
+	cleanup = func() {
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			c.logger.Printf("cleanup clone dir %s: %v", dir, rmErr)
+		}
+	}
+
+	cloneCtx, cancel := context.WithTimeout(ctx, hardKillBudget)
+	defer cancel()
+
+	// "--" before the URL stops a hyphen-prefixed URL from being parsed as a flag.
+	cloneArgs := []string{"clone", "--depth", "1"}
+	if branch != "" {
+		cloneArgs = append(cloneArgs, "--branch", branch)
+	}
+	cloneArgs = append(cloneArgs, "--", gitURL, dir)
+
+	cmd := exec.CommandContext(cloneCtx, "git", cloneArgs...)
+	errb := &cappedBuilder{cap: 8192}
+	cmd.Stderr = errb
+	cmd.Stdout = &cappedBuilder{cap: 8192}
+	if runErr := cmd.Run(); runErr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("git clone %s failed: %v: %s", gitURL, runErr, strings.TrimSpace(errb.b.String()))
+	}
+	return dir, cleanup, nil
+}
+
+// sweepStaleClones removes leftover analyze_code clone directories from prior
+// runs. A clone whose modtime is within hardKillBudget might still be in use by
+// a concurrent instance (or a just-cancelled call whose agy is still reading it),
+// so it is left alone; older ones are reclaimed. Directories still locked by a
+// running process fail RemoveAll on Windows and are skipped (logged at most).
+func (c *config) sweepStaleClones() {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Printf("sweepStaleClones panic: %v", r)
+		}
+	}()
+	// os.ReadDir + prefix match rather than filepath.Glob: a tmpDir containing
+	// glob metacharacters (e.g. '[' in a username) would break a Glob pattern.
+	entries, err := os.ReadDir(c.tmpDir)
+	if err != nil {
+		c.logger.Printf("sweepStaleClones read dir: %v", err)
+		return
+	}
+	cutoff := time.Now().Add(-hardKillBudget)
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "agy-mcp-clone-") {
+			continue
+		}
+		m := filepath.Join(c.tmpDir, entry.Name())
+		info, statErr := os.Stat(m)
+		if statErr != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if rmErr := os.RemoveAll(m); rmErr != nil {
+			c.logger.Printf("sweepStaleClones: could not remove %s (likely still in use): %v", m, rmErr)
+		} else {
+			c.logger.Printf("sweepStaleClones: reclaimed stale clone dir %s", m)
+		}
+	}
+}
+
+func buildAnalyzePrompt(root, focus string) string {
+	var b strings.Builder
+	b.WriteString("You are analyzing a codebase to explain how it is implemented.\n\n")
+	b.WriteString("Project root (read the source files under this directory): " + root + "\n\n")
+
+	if strings.TrimSpace(focus) != "" {
+		b.WriteString("Focus of this analysis: " + strings.TrimSpace(focus) + "\n\n")
+		b.WriteString("Task: Read the relevant source files under the project root and explain, in concrete detail, " +
+			"how the above is implemented. Walk through the key files, functions/types, and the control and data " +
+			"flow involved. Reference concrete file paths and symbol names so the explanation can be followed in " +
+			"the source. Note any important data structures, algorithms, edge-case handling, or patterns/techniques " +
+			"used. ")
+	} else {
+		b.WriteString("Task: Read the source files under the project root and explain how the project is implemented. " +
+			"Cover: the overall architecture and how the pieces fit together; the main entry point(s); the key " +
+			"modules/files and their responsibilities; important data structures and algorithms; the primary " +
+			"control and data flow; and any notable patterns, libraries, or techniques used. Reference concrete " +
+			"file paths and symbol names. ")
+	}
+	b.WriteString("Base your explanation only on what is actually in the source; do not invent behavior. " +
+		"Output only your analysis as plain text. Do NOT edit, write, or create any file.\n")
 	return b.String()
 }
 
