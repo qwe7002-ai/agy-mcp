@@ -976,6 +976,12 @@ func (c *config) runAgyWithArgs(ctx context.Context, prompt, timeout string, ext
 // It resizes the screen buffer to a wide+tall area, clears it, invokes agy,
 // then dumps the rendered buffer text (rows 0..cursorY) to outPath as UTF-8.
 //
+// When reading cells back, trailing cells are skipped: a double-width (CJK)
+// glyph occupies two console cells — a Leading and a Trailing cell — and both
+// report the same .Character. Appending both would duplicate every wide
+// character (e.g. each 漢字 appearing twice), so only non-Trailing cells are
+// emitted.
+//
 // All literal paths are inlined via psSingleQuote to keep escaping consistent
 // with how PowerShell parses single-quoted strings.
 func buildInnerScript(agyExe, promptPath, outPath, timeout string, extraArgs []string) string {
@@ -1009,7 +1015,9 @@ func buildInnerScript(agyExe, promptPath, outPath, timeout string, extraArgs []s
 		`for ($y = 0; $y -lt $rows; $y++) {`,
 		`    $line = New-Object System.Text.StringBuilder`,
 		`    for ($x = 0; $x -lt $cols; $x++) {`,
-		`        [void]$line.Append($cells[$y, $x].Character)`,
+		`        $cell = $cells[$y, $x]`,
+		`        if ($cell.BufferCellType -eq [System.Management.Automation.Host.BufferCellType]::Trailing) { continue }`,
+		`        [void]$line.Append($cell.Character)`,
 		`    }`,
 		`    [void]$sb.AppendLine($line.ToString().TrimEnd())`,
 		`}`,
